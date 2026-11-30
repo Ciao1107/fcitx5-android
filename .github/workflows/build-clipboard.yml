@@ -81,16 +81,18 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:testDebugUnitTest --tests 'org.fcitx.fcitx5.android.input.clipboard.ClipboardSelectionTest' -PbuildABI="$BUILD_ABI" --stacktrace --console=plain
 
-      - name: Build installable debug APK
+      - name: Build installable debug APKs
         working-directory: source
         run: |
-          ./gradlew :app:assembleDebug -PbuildABI="$BUILD_ABI" --stacktrace --console=plain
+          ./gradlew :app:assembleDebug :plugin:rime:assembleDebug -PbuildABI="$BUILD_ABI" --stacktrace --console=plain
 
-      - name: Upload APK
+      - name: Upload app and RIME plugin APKs
         uses: actions/upload-artifact@v7
         with:
-          name: fcitx5-clipboard-${{ inputs.abi }}-debug
-          path: source/app/build/outputs/apk/debug/**/*.apk
+          name: fcitx5-clipboard-rime-${{ inputs.abi }}-debug
+          path: |
+            source/app/build/outputs/apk/debug/**/*.apk
+            source/plugin/rime/build/outputs/apk/debug/**/*.apk
           if-no-files-found: error
           retention-days: 7
 
