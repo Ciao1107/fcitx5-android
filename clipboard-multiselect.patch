@@ -1,0 +1,766 @@
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt
+index 92bc852..9bb8e45 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt
+@@ -120,6 +120,18 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
+         updateItemCount()
+     }
+ 
++    /** Soft-delete only explicitly selected, still-existing entries, including pinned ones. */
++    suspend fun deleteSelected(ids: IntArray): IntArray = clbDb.withTransaction {
++        val existing = clbDao.findAllIds().toHashSet()
++        val selected = ids.distinct().filter { it in existing }.toIntArray()
++        // Stay below the SQLite bind-variable limit on older Android releases.
++        selected.toList().chunked(900).forEach {
++            clbDao.markAsDeleted(*it.toIntArray())
++        }
++        updateItemCount()
++        selected
++    }
++
+     suspend fun deleteAll(skipPinned: Boolean = true): IntArray {
+         val ids = if (skipPinned) {
+             clbDao.findUnpinnedIds()
+@@ -132,12 +144,20 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
+     }
+ 
+     suspend fun undoDelete(vararg ids: Int) {
+-        clbDao.undoDelete(*ids)
+-        updateItemCount()
++        clbDb.withTransaction {
++            ids.toList().chunked(900).forEach {
++                clbDao.undoDelete(*it.toIntArray())
++            }
++            updateItemCount()
++        }
+     }
+ 
+-    suspend fun realDelete() {
+-        clbDao.realDelete()
++    suspend fun realDelete(vararg ids: Int) {
++        clbDb.withTransaction {
++            ids.toList().chunked(900).forEach {
++                clbDao.realDelete(*it.toIntArray())
++            }
++        }
+     }
+ 
+     suspend fun nukeTable() {
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt
+index cf55dad..268e420 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt
+@@ -59,6 +59,6 @@ interface ClipboardDao {
+     @Query("UPDATE ${ClipboardEntry.TABLE_NAME} SET deleted=0 WHERE id in (:ids) AND deleted=1")
+     suspend fun undoDelete(vararg ids: Int)
+ 
+-    @Query("DELETE FROM ${ClipboardEntry.TABLE_NAME} WHERE deleted=1")
+-    suspend fun realDelete()
++    @Query("DELETE FROM ${ClipboardEntry.TABLE_NAME} WHERE deleted=1 AND id IN (:ids)")
++    suspend fun realDelete(vararg ids: Int)
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt
+index bd7c7fa..67719fe 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt
+@@ -83,19 +83,79 @@ abstract class ClipboardAdapter(
+ 
+     private var popupMenu: PopupMenu? = null
+ 
++    private val selection = ClipboardSelection()
++    private val selectionPayload = Any()
++    var interactionEnabled = true
++
++    val isSelectionMode: Boolean
++        get() = selection.isActive
++
++    val selectedCount: Int
++        get() = selection.count
++
++    fun selectedIds(): IntArray = selection.snapshot()
++
++    fun enterSelectionMode(id: Int? = null) {
++        popupMenu?.dismiss()
++        selection.enter(id)
++        notifyItemRangeChanged(0, itemCount, selectionPayload)
++        onSelectionChanged()
++    }
++
++    fun exitSelectionMode() {
++        if (!isSelectionMode) return
++        selection.clear()
++        notifyItemRangeChanged(0, itemCount, selectionPayload)
++        onSelectionChanged()
++    }
++
++    private fun toggleSelection(id: Int) {
++        selection.toggle(id)
++        // snapshot() does not load additional pages or depend on stale holder positions.
++        val snapshot = snapshot()
++        val index = snapshot.items.indexOfFirst { it.id == id }
++        if (index >= 0) {
++            notifyItemChanged(snapshot.placeholdersBefore + index, selectionPayload)
++        }
++        onSelectionChanged()
++    }
++
++    override fun onBindViewHolder(holder: ViewHolder, position: Int, payloads: MutableList<Any>) {
++        if (payloads.isNotEmpty() && payloads.all { it === selectionPayload }) {
++            val entry = peek(position)
++            holder.entryUi.setSelection(isSelectionMode && entry != null, entry?.let { selection.contains(it.id) } == true)
++        } else {
++            onBindViewHolder(holder, position)
++        }
++    }
++
+     class ViewHolder(val entryUi: ClipboardEntryUi) : RecyclerView.ViewHolder(entryUi.root)
+ 
+     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder =
+         ViewHolder(ClipboardEntryUi(parent.context, theme, entryRadius))
+ 
+     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
+-        val entry = getItem(position) ?: return
++        val entry = getItem(position)
+         with(holder.entryUi) {
++            if (entry == null) {
++                setEntry("", false)
++                setSelection(false, false)
++                root.setOnClickListener(null)
++                root.setOnLongClickListener(null)
++                return
++            }
+             setEntry(excerptText(entry.text, entry.sensitive && maskSensitive), entry.pinned)
++            setSelection(isSelectionMode, selection.contains(entry.id))
+             root.setOnClickListener {
+-                onPaste(entry)
++                if (!interactionEnabled) return@setOnClickListener
++                if (isSelectionMode) toggleSelection(entry.id) else onPaste(entry)
+             }
+             root.setOnLongClickListener {
++                if (!interactionEnabled) return@setOnLongClickListener true
++                if (isSelectionMode) {
++                    toggleSelection(entry.id)
++                    return@setOnLongClickListener true
++                }
+                 val popup = PopupMenu(ctx, root)
+                 val menu = popup.menu
+                 val iconTint = ctx.styledColor(android.R.attr.colorControlNormal)
+@@ -114,6 +174,9 @@ abstract class ClipboardAdapter(
+                 menu.item(R.string.share, R.drawable.ic_baseline_share_24, iconTint) {
+                     onShare(entry)
+                 }
++                menu.item(R.string.clipboard_select, R.drawable.ic_baseline_check_circle_24, iconTint) {
++                    enterSelectionMode(entry.id)
++                }
+                 menu.item(R.string.delete, R.drawable.ic_baseline_delete_24, iconTint) {
+                     onDelete(entry.id)
+                 }
+@@ -131,7 +194,9 @@ abstract class ClipboardAdapter(
+         }
+     }
+ 
+-    fun getEntryAt(position: Int) = getItem(position)
++    fun getEntryAt(position: Int) = if (position in 0 until itemCount) peek(position) else null
++
++    abstract fun onSelectionChanged()
+ 
+     fun onDetached() {
+         popupMenu?.dismiss()
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
+index 6d6eb53..c618c95 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
+@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
+ import android.graphics.drawable.RippleDrawable
+ import android.text.TextUtils
+ import android.view.View
++import android.widget.CheckBox
+ import org.fcitx.fcitx5.android.R
+ import org.fcitx.fcitx5.android.data.theme.Theme
+ import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView
+@@ -59,6 +60,16 @@ class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radi
+         })
+     }
+ 
++    private val selectionIndicator = CheckBox(ctx).apply {
++        isClickable = false
++        isFocusable = false
++        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++        buttonTintList = ColorStateList.valueOf(theme.altKeyTextColor)
++        visibility = View.GONE
++        minimumWidth = 0
++        minimumHeight = 0
++    }
++
+     override val root = CustomGestureView(ctx).apply {
+         isClickable = true
+         minimumHeight = dp(30)
+@@ -74,6 +85,24 @@ class ClipboardEntryUi(override val ctx: Context, private val theme: Theme, radi
+             setColor(theme.clipboardEntryColor)
+         }
+         add(layout, lParams(matchParent, matchParent))
++        add(selectionIndicator, lParams(dp(32), matchParent, android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL))
++    }
++
++    fun setSelection(selecting: Boolean, selected: Boolean) {
++        selectionIndicator.visibility = if (selecting) View.VISIBLE else View.GONE
++        selectionIndicator.isChecked = selected
++        root.isSelected = selected
++        layout.setPaddingRelative(if (selecting) dp(32) else 0, 0, 0, 0)
++        (root.background as GradientDrawable).setStroke(
++            if (selected) dp(2) else 0,
++            theme.altKeyTextColor
++        )
++        root.contentDescription = if (selecting) {
++            ctx.getString(
++                if (selected) R.string.clipboard_item_selected else R.string.clipboard_item_not_selected,
++                textView.text
++            )
++        } else null
+     }
+ 
+     fun setEntry(text: String, pinned: Boolean) {
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt
+index fef73bf..dc8d4e2 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt
+@@ -23,6 +23,7 @@ import splitties.views.dsl.core.add
+ import splitties.views.dsl.core.horizontalLayout
+ import splitties.views.dsl.core.lParams
+ import splitties.views.dsl.core.matchParent
++import splitties.views.dsl.core.textView
+ import splitties.views.dsl.core.view
+ import splitties.views.dsl.recyclerview.recyclerView
+ import timber.log.Timber
+@@ -57,12 +58,46 @@ class ClipboardUi(override val ctx: Context, private val theme: Theme) : Ui {
+         contentDescription = ctx.getString(R.string.delete_all)
+     }
+ 
++    val selectButton = ToolButton(ctx, R.drawable.ic_baseline_check_circle_24, theme).apply {
++        contentDescription = ctx.getString(R.string.clipboard_select)
++    }
++
++    private val selectionCount = textView {
++        setTextColor(theme.altKeyTextColor)
++        textSize = 14f
++        gravity = android.view.Gravity.CENTER
++        visibility = View.GONE
++        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
++        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
++    }
++
+     val extension = horizontalLayout {
++        gravity = android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
++        add(selectionCount, lParams(dp(40), dp(40)))
++        add(selectButton, lParams(dp(40), dp(40)))
+         add(deleteAllButton, lParams(dp(40), dp(40)))
+     }
+ 
++    fun setSelectionMode(selecting: Boolean, count: Int) {
++        selectionCount.visibility = if (selecting) View.VISIBLE else View.GONE
++        selectionCount.text = count.toString()
++        selectionCount.contentDescription = ctx.getString(R.string.clipboard_num_selected, count)
++        selectButton.setIcon(if (selecting) R.drawable.ic_clipboard_cancel_selection_24 else R.drawable.ic_baseline_check_circle_24)
++        selectButton.contentDescription = ctx.getString(
++            if (selecting) R.string.clipboard_cancel_selection else R.string.clipboard_select
++        )
++        deleteAllButton.setIcon(if (selecting) R.drawable.ic_baseline_delete_24 else R.drawable.ic_baseline_delete_sweep_24)
++        deleteAllButton.contentDescription = if (selecting) {
++            ctx.getString(R.string.clipboard_delete_selected, count)
++        } else ctx.getString(R.string.delete_all)
++        deleteAllButton.isEnabled = !selecting || count > 0
++        deleteAllButton.alpha = if (deleteAllButton.isEnabled) 1f else 0.4f
++    }
++
+     private fun setDeleteButtonShown(enabled: Boolean) {
+-        deleteAllButton.visibility = if (enabled) View.VISIBLE else View.INVISIBLE
++        val visibility = if (enabled) View.VISIBLE else View.INVISIBLE
++        deleteAllButton.visibility = visibility
++        selectButton.visibility = visibility
+     }
+ 
+     fun switchUiByState(state: ClipboardStateMachine.State) {
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt
+index af06c30..a7c6c48 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt
+@@ -16,6 +16,7 @@ import androidx.core.text.buildSpannedString
+ import androidx.core.text.color
+ import androidx.core.view.updateLayoutParams
+ import androidx.lifecycle.lifecycleScope
++import androidx.paging.CombinedLoadStates
+ import androidx.paging.Pager
+ import androidx.paging.PagingConfig
+ import androidx.recyclerview.widget.ItemTouchHelper
+@@ -25,6 +26,7 @@ import com.google.android.material.snackbar.BaseTransientBottomBar.BaseCallback
+ import com.google.android.material.snackbar.Snackbar
+ import com.google.android.material.snackbar.SnackbarContentLayout
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.launch
+ import org.fcitx.fcitx5.android.R
+ import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
+@@ -83,9 +85,17 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+     private val clipboardEntryRadius by ThemeManager.prefs.clipboardEntryRadius
+ 
+     private val clipboardEntriesPager by lazy {
+-        Pager(PagingConfig(pageSize = 16)) { ClipboardManager.allEntries() }
++        Pager(PagingConfig(pageSize = 16, enablePlaceholders = false)) { ClipboardManager.allEntries() }
+     }
+     private var adapterSubmitJob: Job? = null
++    private var isAttached = false
++    private var attachmentGeneration = 0
++    private var deletingSelection = false
++
++    private val loadStateListener: (CombinedLoadStates) -> Unit = {
++        val empty = it.append.endOfPaginationReached && adapter.itemCount < 1
++        stateMachine.push(ClipboardDbUpdated, ClipboardDbEmpty to empty)
++    }
+ 
+     private val adapter: ClipboardAdapter by lazy {
+         object : ClipboardAdapter(
+@@ -93,6 +103,15 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+             context.dp(clipboardEntryRadius.toFloat()),
+             clipboardMaskSensitive
+         ) {
++            override fun onSelectionChanged() {
++                ui.setSelectionMode(isSelectionMode, selectedCount)
++                if (deletingSelection) {
++                    ui.selectButton.isEnabled = false
++                    ui.deleteAllButton.isEnabled = false
++                    ui.deleteAllButton.alpha = 0.4f
++                }
++            }
++
+             override fun onPin(id: Int) {
+                 service.lifecycleScope.launch { ClipboardManager.pin(id) }
+             }
+@@ -141,6 +160,7 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+                     recyclerView: RecyclerView,
+                     viewHolder: RecyclerView.ViewHolder
+                 ): Int {
++                    if (this@ClipboardWindow.adapter.isSelectionMode || deletingSelection) return 0
+                     return makeMovementFlags(0, ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT)
+                 }
+ 
+@@ -153,7 +173,13 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+                 }
+ 
+                 override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
+-                    val entry = adapter.getEntryAt(viewHolder.bindingAdapterPosition) ?: return
++                    val position = viewHolder.bindingAdapterPosition
++                    if (position == RecyclerView.NO_POSITION) return
++                    if (this@ClipboardWindow.adapter.isSelectionMode || deletingSelection) {
++                        this@ClipboardWindow.adapter.notifyItemChanged(position)
++                        return
++                    }
++                    val entry = this@ClipboardWindow.adapter.getEntryAt(position) ?: return
+                     service.lifecycleScope.launch {
+                         ClipboardManager.delete(entry.id)
+                         showUndoSnackbar(entry.id)
+@@ -163,9 +189,53 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+             enableUi.enableButton.setOnClickListener {
+                 clipboardEnabledPref.setValue(true)
+             }
++            selectButton.setOnClickListener {
++                if (deletingSelection) return@setOnClickListener
++                promptMenu?.dismiss()
++                if (this@ClipboardWindow.adapter.isSelectionMode) {
++                    this@ClipboardWindow.adapter.exitSelectionMode()
++                } else {
++                    this@ClipboardWindow.adapter.enterSelectionMode()
++                }
++            }
+             deleteAllButton.setOnClickListener {
+-                service.lifecycleScope.launch {
+-                    promptDeleteAll(ClipboardManager.haveUnpinned())
++                if (deletingSelection) return@setOnClickListener
++                if (this@ClipboardWindow.adapter.isSelectionMode) {
++                    deleteSelected()
++                } else {
++                    service.lifecycleScope.launch {
++                        val skipPinned = ClipboardManager.haveUnpinned()
++                        if (isAttached && !this@ClipboardWindow.adapter.isSelectionMode) {
++                            promptDeleteAll(skipPinned)
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    private fun deleteSelected() {
++        val ids = adapter.selectedIds()
++        if (ids.isEmpty() || deletingSelection) return
++        deletingSelection = true
++        val generation = attachmentGeneration
++        adapter.interactionEnabled = false
++        adapter.onSelectionChanged()
++        service.lifecycleScope.launch {
++            try {
++                val deleted = ClipboardManager.deleteSelected(ids)
++                if (isAttached && generation == attachmentGeneration) {
++                    adapter.exitSelectionMode()
++                    if (deleted.isNotEmpty()) showUndoSnackbar(*deleted)
++                } else {
++                    ClipboardManager.realDelete(*deleted)
++                }
++            } finally {
++                deletingSelection = false
++                adapter.interactionEnabled = true
++                if (isAttached) {
++                    ui.selectButton.isEnabled = true
++                    adapter.onSelectionChanged()
+                 }
+             }
+         }
+@@ -210,23 +280,24 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+             .setTextColor(theme.popupTextColor)
+             .setActionTextColor(theme.genericActiveBackgroundColor)
+             .setAction(R.string.undo) {
++                val ids = pendingDeleteIds.toIntArray()
++                pendingDeleteIds.clear()
+                 service.lifecycleScope.launch {
+-                    ClipboardManager.undoDelete(*pendingDeleteIds.toIntArray())
+-                    pendingDeleteIds.clear()
++                    ClipboardManager.undoDelete(*ids)
+                 }
+             }
+             .addCallback(object : Snackbar.Callback() {
+                 override fun onDismissed(transientBottomBar: Snackbar, event: Int) {
+-                    if (snackbarInstance === transientBottomBar) {
+-                        snackbarInstance = null
+-                    }
++                    if (snackbarInstance !== transientBottomBar) return
++                    snackbarInstance = null
+                     when (event) {
+                         BaseCallback.DISMISS_EVENT_SWIPE,
+                         BaseCallback.DISMISS_EVENT_MANUAL,
+                         BaseCallback.DISMISS_EVENT_TIMEOUT -> {
++                            val ids = pendingDeleteIds.toIntArray()
++                            pendingDeleteIds.clear()
+                             service.lifecycleScope.launch {
+-                                ClipboardManager.realDelete()
+-                                pendingDeleteIds.clear()
++                                ClipboardManager.realDelete(*ids)
+                             }
+                         }
+                         BaseCallback.DISMISS_EVENT_ACTION,
+@@ -252,6 +323,8 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+     }
+ 
+     override fun onAttached() {
++        isAttached = true
++        attachmentGeneration++
+         val isEmpty = ClipboardManager.itemCount == 0
+         val isListening = clipboardEnabledPref.getValue()
+         val initialState = when {
+@@ -260,16 +333,17 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+             else -> Normal
+         }
+         stateMachine = ClipboardStateMachine.new(initialState, isEmpty, isListening) {
++            if (it != Normal) adapter.exitSelectionMode()
+             ui.switchUiByState(it)
+         }
+         // manually switch to initial ui
+         ui.switchUiByState(initialState)
+-        adapter.addLoadStateListener {
+-            val empty = it.append.endOfPaginationReached && adapter.itemCount < 1
+-            stateMachine.push(ClipboardDbUpdated, ClipboardDbEmpty to empty)
+-        }
++        adapter.exitSelectionMode()
++        ui.selectButton.isEnabled = !deletingSelection
++        adapter.onSelectionChanged()
++        adapter.addLoadStateListener(loadStateListener)
+         adapterSubmitJob = service.lifecycleScope.launch {
+-            clipboardEntriesPager.flow.collect {
++            clipboardEntriesPager.flow.collectLatest {
+                 adapter.submitData(it)
+             }
+         }
+@@ -277,7 +351,11 @@ class ClipboardWindow : InputWindow.ExtendedInputWindow<ClipboardWindow>() {
+     }
+ 
+     override fun onDetached() {
++        isAttached = false
++        attachmentGeneration++
+         clipboardEnabledPref.unregisterOnChangeListener(clipboardEnabledListener)
++        adapter.removeLoadStateListener(loadStateListener)
++        adapter.exitSelectionMode()
+         adapter.onDetached()
+         adapterSubmitJob?.cancel()
+         promptMenu?.dismiss()
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 40ef2c9..c328a39 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -321,4 +321,10 @@
+     <string name="keyboard_height_percent_base">键盘高度百分比</string>
+     <string name="display_metrics">显示指标 (Resources.getDisplayMetrics)</string>
+     <string name="real_size">真实尺寸 (Display.getRealSize)</string>
++    <string name="clipboard_select">多选</string>
++    <string name="clipboard_cancel_selection">取消多选</string>
++    <string name="clipboard_num_selected">已选择 %1$d 项</string>
++    <string name="clipboard_delete_selected">删除选中的 %1$d 项</string>
++    <string name="clipboard_item_selected">已选中：%1$s</string>
++    <string name="clipboard_item_not_selected">未选中：%1$s</string>
+ </resources>
+diff --git a/app/src/main/res/values-zh-rTW/strings.xml b/app/src/main/res/values-zh-rTW/strings.xml
+index fa9bc4e..e7e7b87 100644
+--- a/app/src/main/res/values-zh-rTW/strings.xml
++++ b/app/src/main/res/values-zh-rTW/strings.xml
+@@ -316,4 +316,10 @@
+     <string name="emoji_skin_tone_type_6">🏿 深膚色 (Type-6)</string>
+     <string name="hide_unsupported_emojis">隱藏不支援的表情</string>
+     <string name="preferred_voice_input">首選語音輸入</string>
++    <string name="clipboard_select">多選</string>
++    <string name="clipboard_cancel_selection">取消多選</string>
++    <string name="clipboard_num_selected">已選取 %1$d 項</string>
++    <string name="clipboard_delete_selected">刪除選取的 %1$d 項</string>
++    <string name="clipboard_item_selected">已選取：%1$s</string>
++    <string name="clipboard_item_not_selected">未選取：%1$s</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fe1fd3a..6eedf13 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -321,4 +321,10 @@
+     <string name="keyboard_height_percent_base">Keyboard height percent base</string>
+     <string name="display_metrics">Display metrics (Resources.getDisplayMetrics)</string>
+     <string name="real_size">Real size (Display.getRealSize)</string>
++    <string name="clipboard_select">Select items</string>
++    <string name="clipboard_cancel_selection">Cancel selection</string>
++    <string name="clipboard_num_selected">%1$d item(s) selected</string>
++    <string name="clipboard_delete_selected">Delete %1$d selected item(s)</string>
++    <string name="clipboard_item_selected">Selected: %1$s</string>
++    <string name="clipboard_item_not_selected">Not selected: %1$s</string>
+ </resources>
+diff --git a/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt b/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt
+new file mode 100644
+index 0000000..88858db
+--- /dev/null
++++ b/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt
+@@ -0,0 +1,75 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android
++
++import androidx.room.Room
++import androidx.test.platform.app.InstrumentationRegistry
++import kotlinx.coroutines.runBlocking
++import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardDatabase
++import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Before
++import org.junit.Test
++
++class ClipboardDaoTest {
++    private lateinit var database: ClipboardDatabase
++
++    @Before
++    fun setUp() {
++        database = Room.inMemoryDatabaseBuilder(
++            InstrumentationRegistry.getInstrumentation().targetContext,
++            ClipboardDatabase::class.java
++        ).build()
++    }
++
++    @After
++    fun tearDown() {
++        database.close()
++    }
++
++    @Test
++    fun batchDeleteAndUndoPreserveUnselectedEntries() = runBlocking {
++        val dao = database.clipboardDao()
++        val first = dao.insert(ClipboardEntry(text = "first")).toInt()
++        val pinned = dao.insert(ClipboardEntry(text = "pinned", pinned = true)).toInt()
++        val other = dao.insert(ClipboardEntry(text = "other")).toInt()
++
++        dao.markAsDeleted(first, pinned)
++        assertNull(dao.get(first))
++        assertNull(dao.get(pinned))
++        assertNotNull(dao.get(other))
++        assertEquals(1, dao.itemCount())
++
++        dao.undoDelete(first, pinned)
++        assertEquals(3, dao.itemCount())
++        assertTrue(dao.get(pinned)!!.pinned)
++    }
++
++    @Test
++    fun commitDoesNotPurgeAnotherPendingBatch() = runBlocking {
++        val dao = database.clipboardDao()
++        val first = dao.insert(ClipboardEntry(text = "older batch")).toInt()
++        val second = dao.insert(ClipboardEntry(text = "newer batch")).toInt()
++        dao.markAsDeleted(first)
++        dao.markAsDeleted(second)
++
++        dao.realDelete(first)
++        dao.undoDelete(second)
++        assertNull(dao.get(first))
++        assertNotNull(dao.get(second))
++        assertEquals(1, dao.itemCount())
++    }
++
++    @Test
++    fun commitDoesNotDeleteEntriesAlreadyRestored() = runBlocking {
++        val dao = database.clipboardDao()
++        val id = dao.insert(ClipboardEntry(text = "restored")).toInt()
++        dao.markAsDeleted(id)
++        dao.undoDelete(id)
++        dao.realDelete(id)
++        assertNotNull(dao.get(id))
++    }
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt
+new file mode 100644
+index 0000000..c13cf58
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt
+@@ -0,0 +1,36 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android.input.clipboard
++
++/** Keep selection keyed by database IDs, never by positions in the paged list. */
++internal class ClipboardSelection {
++    private val selectedIds = linkedSetOf<Int>()
++
++    var isActive = false
++        private set
++
++    val count: Int
++        get() = selectedIds.size
++
++    fun contains(id: Int): Boolean = id in selectedIds
++
++    fun enter(id: Int? = null) {
++        selectedIds.clear()
++        isActive = true
++        id?.let { selectedIds.add(it) }
++    }
++
++    fun toggle(id: Int) {
++        if (!isActive) return
++        if (!selectedIds.remove(id)) selectedIds.add(id)
++    }
++
++    fun snapshot(): IntArray = selectedIds.toIntArray()
++
++    fun clear() {
++        selectedIds.clear()
++        isActive = false
++    }
++}
+diff --git a/app/src/main/res/drawable/ic_clipboard_cancel_selection_24.xml b/app/src/main/res/drawable/ic_clipboard_cancel_selection_24.xml
+new file mode 100644
+index 0000000..ccee730
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_clipboard_cancel_selection_24.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#FF000000"
++        android:pathData="M18.3,5.71L12,12l6.3,6.29 -1.42,1.42L10.59,13.42 4.3,19.71 2.88,18.29 9.17,12 2.88,5.71 4.3,4.29 10.59,10.58 16.88,4.29z" />
++</vector>
+diff --git a/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelectionTest.kt b/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelectionTest.kt
+new file mode 100644
+index 0000000..eabdcaa
+--- /dev/null
++++ b/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelectionTest.kt
+@@ -0,0 +1,84 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android.input.clipboard
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class ClipboardSelectionTest {
++    @Test
++    fun startsInactive() {
++        val selection = ClipboardSelection()
++        assertFalse(selection.isActive)
++        assertEquals(0, selection.count)
++        selection.toggle(7)
++        assertEquals(0, selection.count)
++    }
++
++    @Test
++    fun enterFromMenuSelectsThatEntry() {
++        val selection = ClipboardSelection()
++        selection.enter(42)
++        assertTrue(selection.isActive)
++        assertTrue(selection.contains(42))
++        assertArrayEquals(intArrayOf(42), selection.snapshot())
++    }
++
++    @Test
++    fun togglesIdsWithoutDuplicates() {
++        val selection = ClipboardSelection()
++        selection.enter()
++        selection.toggle(8)
++        selection.toggle(15)
++        selection.toggle(8)
++        assertArrayEquals(intArrayOf(15), selection.snapshot())
++        assertEquals(1, selection.count)
++        selection.toggle(15)
++        assertTrue(selection.isActive)
++        assertEquals(0, selection.count)
++    }
++
++    @Test
++    fun snapshotIsIndependentOfLaterSelection() {
++        val selection = ClipboardSelection()
++        selection.enter(21)
++        val pendingDelete = selection.snapshot()
++        selection.toggle(22)
++        selection.clear()
++        assertArrayEquals(intArrayOf(21), pendingDelete)
++        pendingDelete[0] = 99
++        assertFalse(selection.contains(99))
++    }
++
++    @Test
++    fun enteringAgainResetsPreviousSession() {
++        val selection = ClipboardSelection()
++        selection.enter(4)
++        selection.enter(9)
++        assertFalse(selection.contains(4))
++        assertArrayEquals(intArrayOf(9), selection.snapshot())
++    }
++
++    @Test
++    fun clearExitsModeAndDropsAllIds() {
++        val selection = ClipboardSelection()
++        selection.enter(10)
++        selection.toggle(20)
++        selection.clear()
++        assertFalse(selection.isActive)
++        assertEquals(0, selection.count)
++        assertArrayEquals(intArrayOf(), selection.snapshot())
++    }
++
++    @Test
++    fun largeSelectionKeepsExactDatabaseIds() {
++        val selection = ClipboardSelection()
++        selection.enter()
++        val ids = (1..2500).map { it * 13 }.toIntArray()
++        ids.forEach { selection.toggle(it) }
++        assertArrayEquals(ids, selection.snapshot())
++        assertEquals(2500, selection.count)
++    }
++}
