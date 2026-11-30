@@ -168,7 +168,7 @@ index bd7c7fa..67719fe 100644
      fun onDetached() {
          popupMenu?.dismiss()
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
-index 6d6eb53..c618c95 100644
+index 6d6eb53..a621738 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
 @@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
@@ -207,9 +207,9 @@ index 6d6eb53..c618c95 100644
 +        selectionIndicator.visibility = if (selecting) View.VISIBLE else View.GONE
 +        selectionIndicator.isChecked = selected
 +        root.isSelected = selected
-+        layout.setPaddingRelative(if (selecting) dp(32) else 0, 0, 0, 0)
++        layout.setPaddingRelative(if (selecting) ctx.dp(32) else 0, 0, 0, 0)
 +        (root.background as GradientDrawable).setStroke(
-+            if (selected) dp(2) else 0,
++            if (selected) ctx.dp(2) else 0,
 +            theme.altKeyTextColor
 +        )
 +        root.contentDescription = if (selecting) {
