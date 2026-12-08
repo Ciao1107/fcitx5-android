@@ -1,5 +1,86 @@
+diff --git a/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt b/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..88858dbbd15e05c1becada233b48de87499ee597
+--- /dev/null
++++ b/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt
+@@ -0,0 +1,75 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android
++
++import androidx.room.Room
++import androidx.test.platform.app.InstrumentationRegistry
++import kotlinx.coroutines.runBlocking
++import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardDatabase
++import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Before
++import org.junit.Test
++
++class ClipboardDaoTest {
++    private lateinit var database: ClipboardDatabase
++
++    @Before
++    fun setUp() {
++        database = Room.inMemoryDatabaseBuilder(
++            InstrumentationRegistry.getInstrumentation().targetContext,
++            ClipboardDatabase::class.java
++        ).build()
++    }
++
++    @After
++    fun tearDown() {
++        database.close()
++    }
++
++    @Test
++    fun batchDeleteAndUndoPreserveUnselectedEntries() = runBlocking {
++        val dao = database.clipboardDao()
++        val first = dao.insert(ClipboardEntry(text = "first")).toInt()
++        val pinned = dao.insert(ClipboardEntry(text = "pinned", pinned = true)).toInt()
++        val other = dao.insert(ClipboardEntry(text = "other")).toInt()
++
++        dao.markAsDeleted(first, pinned)
++        assertNull(dao.get(first))
++        assertNull(dao.get(pinned))
++        assertNotNull(dao.get(other))
++        assertEquals(1, dao.itemCount())
++
++        dao.undoDelete(first, pinned)
++        assertEquals(3, dao.itemCount())
++        assertTrue(dao.get(pinned)!!.pinned)
++    }
++
++    @Test
++    fun commitDoesNotPurgeAnotherPendingBatch() = runBlocking {
++        val dao = database.clipboardDao()
++        val first = dao.insert(ClipboardEntry(text = "older batch")).toInt()
++        val second = dao.insert(ClipboardEntry(text = "newer batch")).toInt()
++        dao.markAsDeleted(first)
++        dao.markAsDeleted(second)
++
++        dao.realDelete(first)
++        dao.undoDelete(second)
++        assertNull(dao.get(first))
++        assertNotNull(dao.get(second))
++        assertEquals(1, dao.itemCount())
++    }
++
++    @Test
++    fun commitDoesNotDeleteEntriesAlreadyRestored() = runBlocking {
++        val dao = database.clipboardDao()
++        val id = dao.insert(ClipboardEntry(text = "restored")).toInt()
++        dao.markAsDeleted(id)
++        dao.undoDelete(id)
++        dao.realDelete(id)
++        assertNotNull(dao.get(id))
++    }
++}
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt
-index 92bc852..9bb8e45 100644
+index 92bc8528598cee838e1e0b642abfd2cfd4e05fd4..9bb8e4521000bf14a8c11802dab1dcc96d5bbbcf 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/ClipboardManager.kt
 @@ -120,6 +120,18 @@ object ClipboardManager : ClipboardManager.OnPrimaryClipChangedListener,
@@ -47,7 +128,7 @@ index 92bc852..9bb8e45 100644
  
      suspend fun nukeTable() {
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt
-index cf55dad..268e420 100644
+index cf55dad105b71e0de64367e51c8de8ccf457bc56..268e42078ff134cd60d50a885c023b4939223576 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/db/ClipboardDao.kt
 @@ -59,6 +59,6 @@ interface ClipboardDao {
@@ -61,16 +142,123 @@ index cf55dad..268e420 100644
  }
 \ No newline at end of file
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt
-index bd7c7fa..67719fe 100644
+index bd7c7fa3e88aba89381b29a898b353730ccc189d..8c5652bc92833ed76a465b5431c24343e9af177c 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardAdapter.kt
-@@ -83,19 +83,79 @@ abstract class ClipboardAdapter(
+@@ -5,6 +5,7 @@
+ package org.fcitx.fcitx5.android.input.clipboard
+ 
+ import android.os.Build
++import android.view.View
+ import android.view.ViewGroup
+ import android.widget.PopupMenu
+ import androidx.paging.PagingDataAdapter
+@@ -82,6 +83,150 @@ abstract class ClipboardAdapter(
+     }
  
      private var popupMenu: PopupMenu? = null
- 
++    private var popupAnchor: View? = null
++    private var popupGeneration = 0L
++
 +    private val selection = ClipboardSelection()
 +    private val selectionPayload = Any()
 +    var interactionEnabled = true
++        set(value) {
++            field = value
++            if (!value) dismissPopupMenu()
++        }
++
++    init {
++        // A new paging snapshot may edit/remove an entry without recycling its anchor yet.
++        // Conservatively invalidate even when an unrelated page is presented.
++        addOnPagesUpdatedListener { dismissPopupMenu() }
++    }
++
++    private fun dismissPopupMenu() {
++        popupGeneration++
++        val popup = popupMenu
++        popupMenu = null
++        popupAnchor = null
++        popup?.dismiss()
++    }
++
++    private fun showPopupMenu(popup: PopupMenu, anchor: View) {
++        popupMenu = popup
++        popupAnchor = anchor
++        popup.setOnDismissListener {
++            if (it === popupMenu) {
++                popupGeneration++
++                popupMenu = null
++                popupAnchor = null
++            }
++        }
++        popup.show()
++    }
++
++    private fun isMenuEntryValid(holder: ViewHolder, entry: ClipboardEntry, generation: Long): Boolean {
++        if (generation != popupGeneration || !interactionEnabled || isSelectionMode ||
++            !holder.itemView.isAttachedToWindow
++        ) return false
++        val position = holder.bindingAdapterPosition
++        if (position == RecyclerView.NO_POSITION) return false
++        // Never act on a captured value after an edit, delete, reorder or holder reuse.
++        val current = snapshot().getOrNull(position) ?: return false
++        return !current.deleted && current == entry
++    }
++
++    private fun withMenuEntry(
++        holder: ViewHolder,
++        entry: ClipboardEntry,
++        generation: Long,
++        action: () -> Unit
++    ) {
++        if (!isMenuEntryValid(holder, entry, generation)) {
++            dismissPopupMenu()
++            return
++        }
++        dismissPopupMenu()
++        action()
++    }
++
++    private fun extractionTitle(value: String): String {
++        var end = min(value.length, 96)
++        if (end < value.length && end > 0 && Character.isHighSurrogate(value[end - 1])) end--
++        return value.substring(0, end).replace('\n', ' ').replace('\r', ' ').replace('\t', ' ') +
++                if (end < value.length) "…" else ""
++    }
++
++    private fun showExtractionMenu(holder: ViewHolder, entry: ClipboardEntry, links: Boolean) {
++        val generation = popupGeneration
++        if (!isMenuEntryValid(holder, entry, generation) || (entry.sensitive && maskSensitive)) return
++        val anchor = holder.itemView
++        val popup = PopupMenu(anchor.context, anchor)
++        if (entry.text.length > ClipboardTextExtractor.MAX_INPUT_LENGTH) {
++            popup.menu.add(R.string.clipboard_extract_input_too_long).isEnabled = false
++        } else {
++            // Extraction is deliberately lazy: binding/list scrolling never scans entry text.
++            val results = (if (links) ClipboardTextExtractor.links(entry.text)
++                else ClipboardTextExtractor.verificationCodes(entry.text))
++                .take(ClipboardTextExtractor.MAX_RESULTS)
++            if (results.isEmpty()) {
++                popup.menu.add(
++                    if (links) R.string.clipboard_extract_no_links
++                    else R.string.clipboard_extract_no_codes
++                ).isEnabled = false
++            } else {
++                popup.menu.add(R.string.clipboard_extract_tap_to_paste).isEnabled = false
++                results.forEach { value ->
++                    popup.menu.item(extractionTitle(value)) {
++                        withMenuEntry(holder, entry, generation) {
++                            // Only the label is shortened. Commit the exact extracted value,
++                            // without opening links or changing the clipboard/database entry.
++                            if (!(entry.sensitive && maskSensitive)) onPaste(entry.copy(text = value))
++                        }
++                    }
++                }
++            }
++        }
++        if (isMenuEntryValid(holder, entry, generation)) showPopupMenu(popup, anchor)
++    }
 +
 +    val isSelectionMode: Boolean
 +        get() = selection.isActive
@@ -81,7 +269,7 @@ index bd7c7fa..67719fe 100644
 +    fun selectedIds(): IntArray = selection.snapshot()
 +
 +    fun enterSelectionMode(id: Int? = null) {
-+        popupMenu?.dismiss()
++        dismissPopupMenu()
 +        selection.enter(id)
 +        notifyItemRangeChanged(0, itemCount, selectionPayload)
 +        onSelectionChanged()
@@ -113,14 +301,15 @@ index bd7c7fa..67719fe 100644
 +            onBindViewHolder(holder, position)
 +        }
 +    }
-+
+ 
      class ViewHolder(val entryUi: ClipboardEntryUi) : RecyclerView.ViewHolder(entryUi.root)
  
-     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder =
+@@ -89,53 +234,93 @@ abstract class ClipboardAdapter(
          ViewHolder(ClipboardEntryUi(parent.context, theme, entryRadius))
  
      override fun onBindViewHolder(holder: ViewHolder, position: Int) {
 -        val entry = getItem(position) ?: return
++        if (popupAnchor === holder.itemView) dismissPopupMenu()
 +        val entry = getItem(position)
          with(holder.entryUi) {
 +            if (entry == null) {
@@ -143,32 +332,90 @@ index bd7c7fa..67719fe 100644
 +                    toggleSelection(entry.id)
 +                    return@setOnLongClickListener true
 +                }
++                dismissPopupMenu()
++                val generation = popupGeneration
++                if (!isMenuEntryValid(holder, entry, generation)) return@setOnLongClickListener true
                  val popup = PopupMenu(ctx, root)
                  val menu = popup.menu
                  val iconTint = ctx.styledColor(android.R.attr.colorControlNormal)
-@@ -114,6 +174,9 @@ abstract class ClipboardAdapter(
+                 if (entry.pinned) {
+                     menu.item(R.string.unpin, R.drawable.ic_outline_push_pin_24, iconTint) {
+-                        onUnpin(entry.id)
++                        withMenuEntry(holder, entry, generation) { onUnpin(entry.id) }
+                     }
+                 } else {
+                     menu.item(R.string.pin, R.drawable.ic_baseline_push_pin_24, iconTint) {
+-                        onPin(entry.id)
++                        withMenuEntry(holder, entry, generation) { onPin(entry.id) }
+                     }
+                 }
+                 menu.item(R.string.edit, R.drawable.ic_baseline_edit_24, iconTint) {
+-                    onEdit(entry.id)
++                    withMenuEntry(holder, entry, generation) { onEdit(entry.id) }
+                 }
                  menu.item(R.string.share, R.drawable.ic_baseline_share_24, iconTint) {
-                     onShare(entry)
-                 }
-+                menu.item(R.string.clipboard_select, R.drawable.ic_baseline_check_circle_24, iconTint) {
-+                    enterSelectionMode(entry.id)
+-                    onShare(entry)
++                    withMenuEntry(holder, entry, generation) { onShare(entry) }
 +                }
-                 menu.item(R.string.delete, R.drawable.ic_baseline_delete_24, iconTint) {
-                     onDelete(entry.id)
++                if (!(entry.sensitive && maskSensitive)) {
++                    menu.item(R.string.clipboard_extract_links) {
++                        withMenuEntry(holder, entry, generation) { showExtractionMenu(holder, entry, true) }
++                    }
++                    menu.item(R.string.clipboard_extract_codes) {
++                        withMenuEntry(holder, entry, generation) { showExtractionMenu(holder, entry, false) }
++                    }
++                }
++                menu.item(R.string.clipboard_select, R.drawable.ic_baseline_check_circle_24, iconTint) {
++                    withMenuEntry(holder, entry, generation) { enterSelectionMode(entry.id) }
                  }
-@@ -131,7 +194,9 @@ abstract class ClipboardAdapter(
+                 menu.item(R.string.delete, R.drawable.ic_baseline_delete_24, iconTint) {
+-                    onDelete(entry.id)
++                    withMenuEntry(holder, entry, generation) { onDelete(entry.id) }
+                 }
+                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !DeviceUtil.isSamsungOneUI && !DeviceUtil.isFlyme) {
+                     popup.setForceShowIcon(true)
+                 }
+-                popup.setOnDismissListener {
+-                    if (it === popupMenu) popupMenu = null
+-                }
+-                popupMenu?.dismiss()
+-                popupMenu = popup
+-                popup.show()
++                showPopupMenu(popup, root)
+                 true
+             }
          }
      }
  
 -    fun getEntryAt(position: Int) = getItem(position)
++    override fun onViewDetachedFromWindow(holder: ViewHolder) {
++        if (popupAnchor === holder.itemView) dismissPopupMenu()
++        super.onViewDetachedFromWindow(holder)
++    }
++
++    override fun onViewRecycled(holder: ViewHolder) {
++        if (popupAnchor === holder.itemView) dismissPopupMenu()
++        super.onViewRecycled(holder)
++    }
++
++    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
++        dismissPopupMenu()
++        super.onDetachedFromRecyclerView(recyclerView)
++    }
++
 +    fun getEntryAt(position: Int) = if (position in 0 until itemCount) peek(position) else null
 +
 +    abstract fun onSelectionChanged()
  
      fun onDetached() {
-         popupMenu?.dismiss()
+-        popupMenu?.dismiss()
+-        popupMenu = null
++        dismissPopupMenu()
+     }
+ 
+     abstract fun onPaste(entry: ClipboardEntry)
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
-index 6d6eb53..a621738 100644
+index 6d6eb53ec74077af0be9070e401bfe30de06be57..a62173826373c12c08d7f5ce7db1fdbc2e16e5a7 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardEntryUi.kt
 @@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
@@ -221,8 +468,304 @@ index 6d6eb53..a621738 100644
      }
  
      fun setEntry(text: String, pinned: Boolean) {
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c13cf58bb6e5b879fb135b15a5bca238016c747d
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt
+@@ -0,0 +1,36 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android.input.clipboard
++
++/** Keep selection keyed by database IDs, never by positions in the paged list. */
++internal class ClipboardSelection {
++    private val selectedIds = linkedSetOf<Int>()
++
++    var isActive = false
++        private set
++
++    val count: Int
++        get() = selectedIds.size
++
++    fun contains(id: Int): Boolean = id in selectedIds
++
++    fun enter(id: Int? = null) {
++        selectedIds.clear()
++        isActive = true
++        id?.let { selectedIds.add(it) }
++    }
++
++    fun toggle(id: Int) {
++        if (!isActive) return
++        if (!selectedIds.remove(id)) selectedIds.add(id)
++    }
++
++    fun snapshot(): IntArray = selectedIds.toIntArray()
++
++    fun clear() {
++        selectedIds.clear()
++        isActive = false
++    }
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardTextExtractor.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardTextExtractor.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d77c240211089c06a64cac5679cc13877ed1d369
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardTextExtractor.kt
+@@ -0,0 +1,248 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android.input.clipboard
++
++import java.net.IDN
++import java.net.URI
++
++/**
++ * Bounded, local-only heuristics; never resolves hosts, fetches URLs or decodes text.
++ * Results retain source spelling and order (case-sensitive deduplication).
++ *
++ * Deliberately conservative: no bare domains, credentials, single-label hosts except
++ * localhost, or codes without an adjacent recognised keyword (except all-digit text).
++ * Code/keyword gaps allow only short grammatical glue and at most two line breaks.
++ * Split codes, non-ASCII codes, compact calendar dates (yyyyMM/yyyyMMdd, 1900..2099),
++ * and ambiguous number groups are omitted. This is not semantic SMS classification:
++ * an unlabelled order ID immediately beside an OTP keyword can be indistinguishable.
++ * Chinese sentence punctuation terminates links even in otherwise possible paths.
++ */
++object ClipboardTextExtractor {
++    const val MAX_INPUT_LENGTH = 65536
++    const val MAX_RESULTS = 20
++
++    private val linkStart = Regex("(?i)(?<![a-z0-9_@./:+%\\-])(?:https?://|www\\.)")
++    // Also suppress codes in invalid/unsupported URL-like text, not only returned links.
++    private val urlLikeStart = Regex(
++        "(?i)(?:[a-z][a-z0-9+.-]{0,31}://|www\\.|(?:javascript|file|data|mailto):)"
++    )
++    private val keyword = Regex(
++        "验证码|驗證碼|校验码|校驗碼|动态码|動態碼|动态密码|動態密碼|" +
++            "一次性密码|一次性密碼|认证码|認證碼|" +
++            "(?<![a-z0-9_])(?:verification[ \\t-]+code|security[ \\t-]+code|" +
++            "authentication[ \\t-]+code|one[ -]time[ \\t-]+(?:code|password)|otp)(?![a-z0-9_])",
++        RegexOption.IGNORE_CASE
++    )
++    private val token = Regex("(?<![a-z0-9_])[a-z0-9]{4,8}(?![a-z0-9_])", RegexOption.IGNORE_CASE)
++    private const val SEPARATOR = "[\\s:：=,，\\-—\"'“”‘’「」『』【】()\\[\\]（）]*"
++    private val forwardGap = Regex(
++        "$SEPARATOR(?:(?:is|为|為|是|如下|是您的|为您|為您)$SEPARATOR)?",
++        RegexOption.IGNORE_CASE
++    )
++    private val backwardGap = Regex(
++        "$SEPARATOR(?:(?:is(?:\\s+(?:your|the))?|为|為|是|是您的|为您的|為您的)$SEPARATOR)?",
++        RegexOption.IGNORE_CASE
++    )
++    private val negativeLabel = Regex(
++        "(?:订单(?:号|编号)?|訂單(?:號|編號)?|手机(?:号|号码)?|手機(?:號|號碼)?|" +
++            "电话(?:号|号码)?|電話(?:號|號碼)?|日期|有效期|有效时间|有效時間|有效时长|有效時長|" +
++            "order(?:\\s+(?:number|no\\.?|id))?|phone(?:\\s+number)?|date|" +
++            "valid(?:ity|\\s+for)?|expires?(?:\\s+in)?|expiry)" +
++            "[\\s:：=#\\-]*$",
++        RegexOption.IGNORE_CASE
++    )
++    private val unitAfter = Regex(
++        "^\\s*(?:秒|分钟|分鐘|小时|小時|天|年|月|日|" +
++            "(?:seconds?|secs?|minutes?|mins?|hours?|days?|ms)\\b)",
++        RegexOption.IGNORE_CASE
++    )
++    private val numberBefore = Regex("[0-9][\\s().+/:\\-]+$")
++    private val numberAfter = Regex("^[\\s().+/:\\-]+[0-9]")
++    private val durationToken = Regex("[0-9]+(?:ms|sec|secs|min|mins)", RegexOption.IGNORE_CASE)
++
++    fun links(text: String): List<String> {
++        if (text.length > MAX_INPUT_LENGTH) return emptyList()
++        val result = linkedSetOf<String>()
++        var consumed = 0
++        for (start in linkStart.findAll(text)) {
++            if (start.range.first < consumed) continue
++            val end = spanEnd(text, start.range.first)
++            consumed = end
++            val candidate = trimLink(text.substring(start.range.first, end))
++            if (validLink(candidate)) {
++                result.add(candidate)
++                if (result.size == MAX_RESULTS) break
++            }
++        }
++        return result.toList()
++    }
++
++    fun verificationCodes(text: String): List<String> {
++        if (text.length > MAX_INPUT_LENGTH) return emptyList()
++        val plain = text.trim()
++        if (plain.length in 4..8 && plain.all { it in '0'..'9' }) {
++            return if (calendarDate(plain)) emptyList() else listOf(plain)
++        }
++        val blocked = mutableListOf<IntRange>()
++        var consumed = 0
++        for (start in urlLikeStart.findAll(text)) {
++            if (start.range.first < consumed) continue
++            consumed = spanEnd(text, start.range.first)
++            blocked.add(start.range.first until consumed)
++        }
++        var keywordBlockedIndex = 0
++        val keys = keyword.findAll(text).map { it.range }.filter { range ->
++            while (keywordBlockedIndex < blocked.size && blocked[keywordBlockedIndex].last < range.first) {
++                keywordBlockedIndex++
++            }
++            keywordBlockedIndex == blocked.size || blocked[keywordBlockedIndex].first > range.last
++        }.toList()
++        if (keys.isEmpty()) return emptyList()
++        val result = linkedSetOf<String>()
++        var keyIndex = 0
++        var blockedIndex = 0
++        for (match in token.findAll(text)) {
++            val range = match.range
++            while (keyIndex < keys.size && keys[keyIndex].last < range.first) keyIndex++
++            while (blockedIndex < blocked.size && blocked[blockedIndex].last < range.first) blockedIndex++
++            if (blockedIndex < blocked.size && blocked[blockedIndex].first <= range.last) continue
++            val value = match.value
++            if (value.none { it in '0'..'9' } || calendarDate(value) || durationToken.matches(value)) continue
++            // A neighbouring non-ASCII digit must not turn a larger number into a code.
++            if (range.first > 0 && text[range.first - 1].isDigit()) continue
++            if (range.last + 1 < text.length && text[range.last + 1].isDigit()) continue
++            val before = text.substring(maxOf(0, range.first - 48), range.first)
++            val after = text.substring(range.last + 1, minOf(text.length, range.last + 49))
++            if (negativeLabel.containsMatchIn(before) || unitAfter.containsMatchIn(after)) continue
++            if (after.startsWith("@") || before.endsWith("@")) continue
++            if (before.lastOrNull()?.let { it.isLetter() && it.code > 127 &&
++                    !Character.isIdeographic(it.code) } == true) continue
++            if (after.firstOrNull()?.let { it.isLetter() && it.code > 127 &&
++                    !Character.isIdeographic(it.code) } == true) continue
++            if (numberBefore.containsMatchIn(before) || numberAfter.containsMatchIn(after)) continue
++            val previous = keys.getOrNull(keyIndex - 1)
++            val next = keys.getOrNull(keyIndex)
++            val follows = previous != null && range.first - previous.last <= 33 &&
++                gapMatches(text.substring(previous.last + 1, range.first), forwardGap)
++            val precedes = next != null && next.first > range.last && next.first - range.last <= 33 &&
++                gapMatches(text.substring(range.last + 1, next.first), backwardGap)
++            if (follows || precedes) {
++                result.add(value)
++                if (result.size == MAX_RESULTS) break
++            }
++        }
++        return result.toList()
++    }
++
++    private fun gapMatches(gap: String, pattern: Regex): Boolean =
++        gap.count { it == '\n' } <= 2 && pattern.matches(gap)
++
++    private fun spanEnd(text: String, start: Int): Int {
++        var end = start
++        while (end < text.length) {
++            val c = text[end]
++            if (c.isWhitespace() || c.isISOControl() || c in "<>\"'`\\，。！？；：、…“”‘’") break
++            end++
++        }
++        return end
++    }
++
++    private fun trimLink(raw: String): String {
++        val stack = mutableListOf<Int>()
++        val unmatched = mutableSetOf<Int>()
++        for (i in raw.indices) {
++            val c = raw[i]
++            if (c in "([{（【「『") stack.add(i)
++            if (c in ")]}）】」』") {
++                val opening = when (c) {
++                    ')' -> '('; ']' -> '['; '}' -> '{'; '）' -> '（'
++                    '】' -> '【'; '」' -> '「'; else -> '『'
++                }
++                if (stack.isNotEmpty() && raw[stack.last()] == opening) stack.removeAt(stack.lastIndex)
++                else unmatched.add(i)
++            }
++        }
++        unmatched.addAll(stack)
++        val queryOrFragment = raw.indexOfAny(charArrayOf('?', '#')).let { marker ->
++            // A suffix composed solely of sentence marks (e.g. ".,!?;") is prose,
++            // not a query. Otherwise keep query/fragment punctuation verbatim.
++            if (marker >= 0 && (raw[marker] == '#' ||
++                    raw.substring(marker + 1).any { it !in ".,!?;:" })) marker else -1
++        }
++        var end = raw.length
++        while (end > 0) {
++            val trailingProse = raw[end - 1] in ".,!?;:" &&
++                (queryOrFragment < 0 || end - 1 < queryOrFragment)
++            if (!trailingProse && end - 1 !in unmatched) break
++            end--
++        }
++        return raw.substring(0, end)
++    }
++
++    private fun validLink(original: String): Boolean {
++        val url = if (original.startsWith("www.", true)) "http://$original" else original
++        val authorityStart = url.indexOf("://") + 3
++        if (authorityStart < 3) return false
++        val authorityEnd = url.indexOfAny(charArrayOf('/', '?', '#'), authorityStart)
++            .let { if (it < 0) url.length else it }
++        val authority = url.substring(authorityStart, authorityEnd)
++        if (authority.isEmpty() || '@' in authority || '%' in authority) return false
++        return try {
++            // URI parses syntax only; IDN is validation only. Neither can perform DNS.
++            val parsed = URI("http://$authority")
++            val host: String
++            val portText: String?
++            if (authority.startsWith("[")) {
++                val close = authority.indexOf(']')
++                if (close < 0 || parsed.host == null) return false
++                host = authority.substring(0, close + 1)
++                val rest = authority.substring(close + 1)
++                if (rest.isNotEmpty() && !rest.startsWith(":")) return false
++                portText = if (rest.isEmpty()) null else rest.substring(1)
++            } else {
++                if (authority.count { it == ':' } > 1) return false
++                host = authority.substringBefore(':')
++                portText = if (':' in authority) authority.substringAfter(':') else null
++                if (!validDnsHost(host)) return false
++            }
++            if (host.isEmpty()) return false
++            if (portText != null && (portText.isEmpty() || portText.any { it !in '0'..'9' } ||
++                    portText.toIntOrNull() !in 1..65535)) return false
++            // Escape literal balanced brackets for syntax validation only, never output.
++            val suffix = url.substring(authorityEnd).replace("[", "%5B").replace("]", "%5D")
++                .replace("{", "%7B").replace("}", "%7D")
++            URI("http://example.invalid$suffix")
++            true
++        } catch (_: IllegalArgumentException) {
++            false
++        } catch (_: java.net.URISyntaxException) {
++            false
++        }
++    }
++
++    private fun validDnsHost(host: String): Boolean {
++        val ascii = IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES).removeSuffix(".")
++        if (ascii.equals("localhost", true)) return true
++        if (ascii.length !in 3..253 || '.' !in ascii) return false
++        val labels = ascii.split('.')
++        if (labels.any { it.isEmpty() || it.length > 63 || it.startsWith('-') || it.endsWith('-') }) return false
++        if (ascii.all { it in '0'..'9' || it == '.' }) {
++            return labels.size == 4 && labels.all { it.length <= 3 && it.toIntOrNull() in 0..255 }
++        }
++        return labels.last().any { it in 'a'..'z' || it in 'A'..'Z' }
++    }
++
++    private fun calendarDate(value: String): Boolean {
++        if (value.length !in listOf(6, 8) || value.any { it !in '0'..'9' }) return false
++        val year = value.substring(0, 4).toInt()
++        val month = value.substring(4, 6).toInt()
++        if (year !in 1900..2099 || month !in 1..12) return false
++        if (value.length == 6) return true
++        val day = value.substring(6, 8).toInt()
++        val leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
++        val days = when (month) { 2 -> if (leap) 29 else 28; 4, 6, 9, 11 -> 30; else -> 31 }
++        return day in 1..days
++    }
++}
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt
-index fef73bf..dc8d4e2 100644
+index fef73bf5d000ab64443cd4534f6ca6dd780181b2..dc8d4e2276eaabeaedbb59589db41c1425248db0 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardUi.kt
 @@ -23,6 +23,7 @@ import splitties.views.dsl.core.add
@@ -282,7 +825,7 @@ index fef73bf..dc8d4e2 100644
  
      fun switchUiByState(state: ClipboardStateMachine.State) {
 diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt
-index af06c30..a7c6c48 100644
+index af06c30711b7e6fd00c2a27b40d5d390cf604438..a7c6c480ddef71c10ef36e37973b44978ce9e30e 100644
 --- a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt
 +++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardWindow.kt
 @@ -16,6 +16,7 @@ import androidx.core.text.buildSpannedString
@@ -491,177 +1034,9 @@ index af06c30..a7c6c48 100644
          adapter.onDetached()
          adapterSubmitJob?.cancel()
          promptMenu?.dismiss()
-diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
-index 40ef2c9..c328a39 100644
---- a/app/src/main/res/values-zh-rCN/strings.xml
-+++ b/app/src/main/res/values-zh-rCN/strings.xml
-@@ -321,4 +321,10 @@
-     <string name="keyboard_height_percent_base">键盘高度百分比</string>
-     <string name="display_metrics">显示指标 (Resources.getDisplayMetrics)</string>
-     <string name="real_size">真实尺寸 (Display.getRealSize)</string>
-+    <string name="clipboard_select">多选</string>
-+    <string name="clipboard_cancel_selection">取消多选</string>
-+    <string name="clipboard_num_selected">已选择 %1$d 项</string>
-+    <string name="clipboard_delete_selected">删除选中的 %1$d 项</string>
-+    <string name="clipboard_item_selected">已选中：%1$s</string>
-+    <string name="clipboard_item_not_selected">未选中：%1$s</string>
- </resources>
-diff --git a/app/src/main/res/values-zh-rTW/strings.xml b/app/src/main/res/values-zh-rTW/strings.xml
-index fa9bc4e..e7e7b87 100644
---- a/app/src/main/res/values-zh-rTW/strings.xml
-+++ b/app/src/main/res/values-zh-rTW/strings.xml
-@@ -316,4 +316,10 @@
-     <string name="emoji_skin_tone_type_6">🏿 深膚色 (Type-6)</string>
-     <string name="hide_unsupported_emojis">隱藏不支援的表情</string>
-     <string name="preferred_voice_input">首選語音輸入</string>
-+    <string name="clipboard_select">多選</string>
-+    <string name="clipboard_cancel_selection">取消多選</string>
-+    <string name="clipboard_num_selected">已選取 %1$d 項</string>
-+    <string name="clipboard_delete_selected">刪除選取的 %1$d 項</string>
-+    <string name="clipboard_item_selected">已選取：%1$s</string>
-+    <string name="clipboard_item_not_selected">未選取：%1$s</string>
- </resources>
-diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index fe1fd3a..6eedf13 100644
---- a/app/src/main/res/values/strings.xml
-+++ b/app/src/main/res/values/strings.xml
-@@ -321,4 +321,10 @@
-     <string name="keyboard_height_percent_base">Keyboard height percent base</string>
-     <string name="display_metrics">Display metrics (Resources.getDisplayMetrics)</string>
-     <string name="real_size">Real size (Display.getRealSize)</string>
-+    <string name="clipboard_select">Select items</string>
-+    <string name="clipboard_cancel_selection">Cancel selection</string>
-+    <string name="clipboard_num_selected">%1$d item(s) selected</string>
-+    <string name="clipboard_delete_selected">Delete %1$d selected item(s)</string>
-+    <string name="clipboard_item_selected">Selected: %1$s</string>
-+    <string name="clipboard_item_not_selected">Not selected: %1$s</string>
- </resources>
-diff --git a/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt b/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt
-new file mode 100644
-index 0000000..88858db
---- /dev/null
-+++ b/app/src/androidTest/java/org/fcitx/fcitx5/android/ClipboardDaoTest.kt
-@@ -0,0 +1,75 @@
-+/*
-+ * SPDX-License-Identifier: LGPL-2.1-or-later
-+ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
-+ */
-+package org.fcitx.fcitx5.android
-+
-+import androidx.room.Room
-+import androidx.test.platform.app.InstrumentationRegistry
-+import kotlinx.coroutines.runBlocking
-+import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardDatabase
-+import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
-+import org.junit.After
-+import org.junit.Assert.*
-+import org.junit.Before
-+import org.junit.Test
-+
-+class ClipboardDaoTest {
-+    private lateinit var database: ClipboardDatabase
-+
-+    @Before
-+    fun setUp() {
-+        database = Room.inMemoryDatabaseBuilder(
-+            InstrumentationRegistry.getInstrumentation().targetContext,
-+            ClipboardDatabase::class.java
-+        ).build()
-+    }
-+
-+    @After
-+    fun tearDown() {
-+        database.close()
-+    }
-+
-+    @Test
-+    fun batchDeleteAndUndoPreserveUnselectedEntries() = runBlocking {
-+        val dao = database.clipboardDao()
-+        val first = dao.insert(ClipboardEntry(text = "first")).toInt()
-+        val pinned = dao.insert(ClipboardEntry(text = "pinned", pinned = true)).toInt()
-+        val other = dao.insert(ClipboardEntry(text = "other")).toInt()
-+
-+        dao.markAsDeleted(first, pinned)
-+        assertNull(dao.get(first))
-+        assertNull(dao.get(pinned))
-+        assertNotNull(dao.get(other))
-+        assertEquals(1, dao.itemCount())
-+
-+        dao.undoDelete(first, pinned)
-+        assertEquals(3, dao.itemCount())
-+        assertTrue(dao.get(pinned)!!.pinned)
-+    }
-+
-+    @Test
-+    fun commitDoesNotPurgeAnotherPendingBatch() = runBlocking {
-+        val dao = database.clipboardDao()
-+        val first = dao.insert(ClipboardEntry(text = "older batch")).toInt()
-+        val second = dao.insert(ClipboardEntry(text = "newer batch")).toInt()
-+        dao.markAsDeleted(first)
-+        dao.markAsDeleted(second)
-+
-+        dao.realDelete(first)
-+        dao.undoDelete(second)
-+        assertNull(dao.get(first))
-+        assertNotNull(dao.get(second))
-+        assertEquals(1, dao.itemCount())
-+    }
-+
-+    @Test
-+    fun commitDoesNotDeleteEntriesAlreadyRestored() = runBlocking {
-+        val dao = database.clipboardDao()
-+        val id = dao.insert(ClipboardEntry(text = "restored")).toInt()
-+        dao.markAsDeleted(id)
-+        dao.undoDelete(id)
-+        dao.realDelete(id)
-+        assertNotNull(dao.get(id))
-+    }
-+}
-diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt
-new file mode 100644
-index 0000000..c13cf58
---- /dev/null
-+++ b/app/src/main/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelection.kt
-@@ -0,0 +1,36 @@
-+/*
-+ * SPDX-License-Identifier: LGPL-2.1-or-later
-+ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
-+ */
-+package org.fcitx.fcitx5.android.input.clipboard
-+
-+/** Keep selection keyed by database IDs, never by positions in the paged list. */
-+internal class ClipboardSelection {
-+    private val selectedIds = linkedSetOf<Int>()
-+
-+    var isActive = false
-+        private set
-+
-+    val count: Int
-+        get() = selectedIds.size
-+
-+    fun contains(id: Int): Boolean = id in selectedIds
-+
-+    fun enter(id: Int? = null) {
-+        selectedIds.clear()
-+        isActive = true
-+        id?.let { selectedIds.add(it) }
-+    }
-+
-+    fun toggle(id: Int) {
-+        if (!isActive) return
-+        if (!selectedIds.remove(id)) selectedIds.add(id)
-+    }
-+
-+    fun snapshot(): IntArray = selectedIds.toIntArray()
-+
-+    fun clear() {
-+        selectedIds.clear()
-+        isActive = false
-+    }
-+}
 diff --git a/app/src/main/res/drawable/ic_clipboard_cancel_selection_24.xml b/app/src/main/res/drawable/ic_clipboard_cancel_selection_24.xml
 new file mode 100644
-index 0000000..ccee730
+index 0000000000000000000000000000000000000000..ccee73010dbeba7417bbf850d6a48a09d323e465
 --- /dev/null
 +++ b/app/src/main/res/drawable/ic_clipboard_cancel_selection_24.xml
 @@ -0,0 +1,9 @@
@@ -674,9 +1049,72 @@ index 0000000..ccee730
 +        android:fillColor="#FF000000"
 +        android:pathData="M18.3,5.71L12,12l6.3,6.29 -1.42,1.42L10.59,13.42 4.3,19.71 2.88,18.29 9.17,12 2.88,5.71 4.3,4.29 10.59,10.58 16.88,4.29z" />
 +</vector>
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 40ef2c9f40f3ba075ec7d42944eb23f7d06c1000..f2cbfabf39e916639a74e31696944dc184ef43a4 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -321,4 +321,16 @@
+     <string name="keyboard_height_percent_base">键盘高度百分比</string>
+     <string name="display_metrics">显示指标 (Resources.getDisplayMetrics)</string>
+     <string name="real_size">真实尺寸 (Display.getRealSize)</string>
++    <string name="clipboard_select">多选</string>
++    <string name="clipboard_cancel_selection">取消多选</string>
++    <string name="clipboard_num_selected">已选择 %1$d 项</string>
++    <string name="clipboard_delete_selected">删除选中的 %1$d 项</string>
++    <string name="clipboard_item_selected">已选中：%1$s</string>
++    <string name="clipboard_item_not_selected">未选中：%1$s</string>
++    <string name="clipboard_extract_links">提取链接</string>
++    <string name="clipboard_extract_codes">提取验证码</string>
++    <string name="clipboard_extract_tap_to_paste">点击结果粘贴（最多 20 条）</string>
++    <string name="clipboard_extract_no_links">未找到链接</string>
++    <string name="clipboard_extract_no_codes">未找到验证码</string>
++    <string name="clipboard_extract_input_too_long">文本过长，无法提取（最多 65,536 个字符）</string>
+ </resources>
+diff --git a/app/src/main/res/values-zh-rTW/strings.xml b/app/src/main/res/values-zh-rTW/strings.xml
+index fa9bc4e77665e057214e0ba1c7a7cbec07e39577..b7eeefc0b0c82f2cbb5695e5dcbff0191e677e70 100644
+--- a/app/src/main/res/values-zh-rTW/strings.xml
++++ b/app/src/main/res/values-zh-rTW/strings.xml
+@@ -316,4 +316,16 @@
+     <string name="emoji_skin_tone_type_6">🏿 深膚色 (Type-6)</string>
+     <string name="hide_unsupported_emojis">隱藏不支援的表情</string>
+     <string name="preferred_voice_input">首選語音輸入</string>
++    <string name="clipboard_select">多選</string>
++    <string name="clipboard_cancel_selection">取消多選</string>
++    <string name="clipboard_num_selected">已選取 %1$d 項</string>
++    <string name="clipboard_delete_selected">刪除選取的 %1$d 項</string>
++    <string name="clipboard_item_selected">已選取：%1$s</string>
++    <string name="clipboard_item_not_selected">未選取：%1$s</string>
++    <string name="clipboard_extract_links">擷取連結</string>
++    <string name="clipboard_extract_codes">擷取驗證碼</string>
++    <string name="clipboard_extract_tap_to_paste">點選結果貼上（最多 20 筆）</string>
++    <string name="clipboard_extract_no_links">找不到連結</string>
++    <string name="clipboard_extract_no_codes">找不到驗證碼</string>
++    <string name="clipboard_extract_input_too_long">文字過長，無法擷取（最多 65,536 個字元）</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fe1fd3a0df2b6ba62db5e2d8ed4509b627ac0201..1ecfd4545e9cd98ed0b5d615d5ca5af77c9e3924 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -321,4 +321,16 @@
+     <string name="keyboard_height_percent_base">Keyboard height percent base</string>
+     <string name="display_metrics">Display metrics (Resources.getDisplayMetrics)</string>
+     <string name="real_size">Real size (Display.getRealSize)</string>
++    <string name="clipboard_select">Select items</string>
++    <string name="clipboard_cancel_selection">Cancel selection</string>
++    <string name="clipboard_num_selected">%1$d item(s) selected</string>
++    <string name="clipboard_delete_selected">Delete %1$d selected item(s)</string>
++    <string name="clipboard_item_selected">Selected: %1$s</string>
++    <string name="clipboard_item_not_selected">Not selected: %1$s</string>
++    <string name="clipboard_extract_links">Extract links</string>
++    <string name="clipboard_extract_codes">Extract verification codes</string>
++    <string name="clipboard_extract_tap_to_paste">Tap a result to paste (up to 20 results)</string>
++    <string name="clipboard_extract_no_links">No links found</string>
++    <string name="clipboard_extract_no_codes">No verification codes found</string>
++    <string name="clipboard_extract_input_too_long">Text too long to extract (maximum 65,536 characters)</string>
+ </resources>
 diff --git a/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelectionTest.kt b/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelectionTest.kt
 new file mode 100644
-index 0000000..eabdcaa
+index 0000000000000000000000000000000000000000..eabdcaad5d816d41c502d3f2f3537be7c8cd49f7
 --- /dev/null
 +++ b/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardSelectionTest.kt
 @@ -0,0 +1,84 @@
@@ -762,5 +1200,306 @@ index 0000000..eabdcaa
 +        ids.forEach { selection.toggle(it) }
 +        assertArrayEquals(ids, selection.snapshot())
 +        assertEquals(2500, selection.count)
++    }
++}
+diff --git a/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardTextExtractorTest.kt b/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardTextExtractorTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..18c1aa90d86dce3f7f2bffb56b2ae6f91ca6a8cf
+--- /dev/null
++++ b/app/src/test/java/org/fcitx/fcitx5/android/input/clipboard/ClipboardTextExtractorTest.kt
+@@ -0,0 +1,295 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2026 Fcitx5 for Android Contributors
++ */
++package org.fcitx.fcitx5.android.input.clipboard
++
++import org.junit.Assert.*
++import org.junit.Test
++
++/** All fixtures are synthetic; no Android clipboard, network or framework required. */
++class ClipboardTextExtractorTest {
++    private fun links(text: String, vararg expected: String) =
++        assertEquals(expected.toList(), ClipboardTextExtractor.links(text))
++
++    private fun codes(text: String, vararg expected: String) =
++        assertEquals(expected.toList(), ClipboardTextExtractor.verificationCodes(text))
++
++    @Test fun publicLimits() {
++        assertEquals(65536, ClipboardTextExtractor.MAX_INPUT_LENGTH)
++        assertEquals(20, ClipboardTextExtractor.MAX_RESULTS)
++    }
++
++    @Test fun emptyAndWhitespace() {
++        links(""); links(" \t\n")
++        codes(""); codes(" \t\n")
++    }
++
++    @Test fun httpHttpsAndWww() {
++        links("http://example.com https://example.org www.example.net",
++            "http://example.com", "https://example.org", "www.example.net")
++    }
++
++    @Test fun linksPreserveQueryFragmentCaseAndEscapes() {
++        val url = "HTTPS://ExAmPlE.com/A%2fb?X=1&Y=%E4%BD%A0#MiXeD"
++        links("打开 $url", url)
++    }
++
++    @Test fun queryAndFragmentPunctuationAreNotProse() {
++        for (url in listOf("https://a.test/?q=Hello!", "https://a.test/?next=/a;",
++            "https://a.test/#part!", "https://a.test/?q=%21&n=2,", "https://a.test/#")) {
++            links(url, url)
++        }
++    }
++
++    @Test fun nonAsciiLetterTokensCannotProduceAsciiFragments() {
++        codes("OTP 1234é。OTP Ж1234。OTP 1234α")
++        codes("验证码1234请保密", "1234")
++    }
++
++    @Test fun linkDeduplicationIsStableAndCaseSensitive() {
++        links("https://a.test https://b.test https://a.test HTTPS://a.test",
++            "https://a.test", "https://b.test", "HTTPS://a.test")
++    }
++
++    @Test fun chineseSentencePunctuation() {
++        for (p in listOf("。", "，", "！", "？", "；", "：", "、", "…")) {
++            links("https://example.com/p${p}结束", "https://example.com/p")
++        }
++    }
++
++    @Test fun asciiQuotesAndTrailingSentenceMarks() {
++        links("\"https://example.com/a\" 'http://example.org/b'.",
++            "https://example.com/a", "http://example.org/b")
++        links("https://example.com/a.,!?;", "https://example.com/a")
++    }
++
++    @Test fun removesUnmatchedOuterParentheses() {
++        links("(https://example.com/a) [https://b.test/x] {https://c.test/y}",
++            "https://example.com/a", "https://b.test/x", "https://c.test/y")
++        links("((https://example.com/a)))", "https://example.com/a")
++    }
++
++    @Test fun retainsBalancedNestedParentheses() {
++        val url = "https://example.com/a_(b(c))?q=(X)#(Y)"
++        links("($url)", url)
++        links("https://example.com/a_(b)).", "https://example.com/a_(b)")
++    }
++
++    @Test fun retainsBalancedSquareAndCurlyBrackets() {
++        val url = "https://example.com/a[b]{c}?q=[x]"
++        links("[$url]", url)
++    }
++
++    @Test fun chineseOuterAndBalancedInnerBrackets() {
++        links("（https://example.com/x）", "https://example.com/x")
++        links("【https://example.com/（条目）】", "https://example.com/（条目）")
++    }
++
++    @Test fun ipv4Ipv6LocalhostAndPorts() {
++        links("http://127.0.0.1:8080/a https://[2001:db8::1]:443/x http://localhost:8000/",
++            "http://127.0.0.1:8080/a", "https://[2001:db8::1]:443/x", "http://localhost:8000/")
++    }
++
++    @Test fun unicodeAndPunycodeHostsRetainSourceSpelling() {
++        links("https://例子.测试/路径 https://xn--fsqu00a.xn--0zwm56d/P",
++            "https://例子.测试/路径", "https://xn--fsqu00a.xn--0zwm56d/P")
++    }
++
++    @Test fun rejectsMissingOrUninterpretableHosts() {
++        for (url in listOf("http://", "https:///path", "https://?q=x", "http://#x",
++            "http://-bad.test", "http://bad-.test", "http://bad..test", "http://bad_host.test",
++            "http://machine", "www.", "http://12345", "http://256.2.3.4", "http://1.2.3")) links(url)
++    }
++
++    @Test fun rejectsInvalidPortsCredentialsAndHostEscapes() {
++        for (url in listOf("http://a.test:0/x", "http://a.test:65536/x", "http://a.test:abc/x",
++            "http://a.test:/x", "https://user:pass@a.test/x", "http://%61.test/x",
++            "http://[bad::ip]/x", "http://2001:db8::1/x")) links(url)
++    }
++
++    @Test fun rejectsUnsupportedSchemesAndEmbeddedWww() {
++        links("javascript:alert(1234) file:///tmp/1234 ftp://example.com/x example.com")
++        links("abcwww.example.com user@www.example.com ftp://www.example.com")
++        links("javascript:https://example.com file://https://example.com")
++    }
++
++    @Test fun rejectsMalformedEscapeAndNeverDecodes() {
++        links("https://example.com/%GG https://example.net/%")
++        links("https://example.com/%29%2F?q=%23", "https://example.com/%29%2F?q=%23")
++    }
++
++    @Test fun noLinkTruncationAtInputLimit() {
++        val base = "https://example.com/"
++        val exact = base + "a".repeat(ClipboardTextExtractor.MAX_INPUT_LENGTH - base.length)
++        links(exact, exact)
++        links(exact + "a")
++        links("https://example.com " + " ".repeat(ClipboardTextExtractor.MAX_INPUT_LENGTH))
++    }
++
++    @Test fun linksResultLimitCountsOnlyUniqueValidResults() {
++        val expected = (1..20).map { "https://h$it.test/x" }
++        val text = "http://bad..test " + (1..25).joinToString(" ") {
++            "https://h$it.test/x https://h$it.test/x"
++        }
++        assertEquals(expected, ClipboardTextExtractor.links(text))
++    }
++
++    @Test fun plainAsciiCodeLengthAndWhitespace() {
++        codes("1234", "1234"); codes("12345678", "12345678")
++        codes(" \n004321\t ", "004321")
++        codes("123"); codes("123456789"); codes("13800138000")
++    }
++
++    @Test fun noContextForBareAlphanumericOrOrdinaryNumbers() {
++        codes("a1b2c3"); codes("总数 4321"); codes("余额 123456")
++        codes("订单号：12345678"); codes("ID 123456")
++    }
++
++    @Test fun simplifiedChineseKeywords() {
++        for (key in listOf("验证码", "校验码", "动态码", "动态密码", "一次性密码", "认证码")) {
++            codes("您的${key}：432198，请勿泄露。", "432198")
++        }
++    }
++
++    @Test fun traditionalChineseKeywords() {
++        for (key in listOf("驗證碼", "校驗碼", "動態碼", "動態密碼", "一次性密碼", "認證碼")) {
++            codes("您的${key}為 539127。", "539127")
++        }
++    }
++
++    @Test fun englishKeywordsAndMixedCase() {
++        for (key in listOf("verification code", "SECURITY CODE", "OtP", "one-time code",
++            "one time password", "authentication code")) {
++            codes("Your $key is A3b7C9.", "A3b7C9")
++        }
++    }
++
++    @Test fun codesBeforeKeywordsInBothLanguages() {
++        codes("432198 为您的验证码", "432198")
++        codes("A1b2 is your verification code.", "A1b2")
++        codes("987654 (OTP)", "987654")
++        codes("739126 是您的驗證碼", "739126")
++    }
++
++    @Test fun codeAcrossReasonableLineBreaks() {
++        codes("验证码：\n\n432198", "432198")
++        codes("A1b2\r\nis your OTP", "A1b2")
++        codes("验证码\n\n\n432198")
++        codes("验证码" + " ".repeat(33) + "432198")
++    }
++
++    @Test fun preservesCodeCaseAndLeadingZeros() {
++        codes("OTP: 000042。验证码 aB12Cd", "000042", "aB12Cd")
++    }
++
++    @Test fun codeDeduplicationAndSourceOrder() {
++        codes("432198 是验证码。OTP A1b2。验证码 432198。OTP a1B2。OTP A1b2",
++            "432198", "A1b2", "a1B2")
++    }
++
++    @Test fun rejectsAllLettersAndTokenFragments() {
++        codes("OTP ABCDEF。验证码 123456789。OTP _123456_。OTP abc123456789xyz")
++        codes("OTP a1b2c3d4e")
++    }
++
++    @Test fun rejectsUnicodeDigitsAndMixedDigitFragments() {
++        codes("验证码１２３４５６。OTP ١٢٣٤٥٦。验证码 １123456１。OTP ١1234١")
++    }
++
++    @Test fun rejectsPhoneNumbersWithAndWithoutSeparators() {
++        for (value in listOf("13800138000", "+86 138 0013 8000", "138-0013-8000", "555 1234")) {
++            codes("验证码：$value")
++        }
++        codes("手机号码 12345678 是验证码")
++        codes("phone number: 5551234 is your OTP")
++    }
++
++    @Test fun rejectsSeparatedDatesAndCompactCalendarDates() {
++        for (date in listOf("2026-12-09", "2026/12/09", "2026.12.09", "20261209", "202612",
++            "20000229", "2024-01-01 12:34")) codes("OTP: $date")
++        codes("20261209"); codes("202612")
++        codes("20260230", "20260230") // Invalid date is not excluded by calendar heuristic.
++    }
++
++    @Test fun rejectsOrderNumbersNextToOtpInBothDirections() {
++        codes("验证码 订单号 12345678")
++        codes("订单号：12345678 是验证码")
++        codes("order ID: 123456 is your OTP")
++        codes("OTP order number: A1b2C3")
++    }
++
++    @Test fun rejectsValidityDurationAndUnits() {
++        for (value in listOf("1234秒", "1234 分钟", "1234 hours", "1234min", "1234ms", "1234天")) {
++            codes("OTP $value")
++        }
++        codes("有效期 1234 是验证码")
++        codes("valid for 1234 is your OTP")
++        codes("expires in 1234 is your OTP")
++    }
++
++    @Test fun validityAndPhoneDoNotHideRealCode() {
++        codes("验证码 739126，5分钟内有效，联系电话 13800138000。", "739126")
++        codes("Your OTP is 539127. Valid for 1234 seconds. Order ID 87654321.", "539127")
++    }
++
++    @Test fun urlNumericTokensAreNotCodes() {
++        codes("验证码 https://a.test/123456?OTP=543210#A1b2C3")
++        codes("OTP: www.a.test/?verification-code=123456")
++        codes("OTP https://bad_host.test/?code=123456")
++        codes("OTP file:///tmp/123456")
++        codes("OTP javascript:123456")
++    }
++
++    @Test fun keywordsInsideUrlsDoNotLabelExternalNumbers() {
++        codes("https://example.com/OTP 123456")
++        codes("123456 https://example.com/verification-code")
++        codes("www.example.com/?q=OTP 123456")
++    }
++
++    @Test fun urlAndActualCodeCanCoexist() {
++        codes("https://a.test/123456?OTP=123456，验证码 739126。", "739126")
++        codes("验证码 739126；https://a.test/?n=123456", "739126")
++    }
++
++    @Test fun rejectsEmailAndKeywordSubstrings() {
++        codes("OTP 123456@example.com")
++        codes("myOTP 123456 photp 543210 verification codes 876543")
++        codes("OTPfoo 123456")
++    }
++
++    @Test fun rejectsSplitCodesAndDistantUnrelatedText() {
++        codes("验证码 123 456")
++        codes("OTP 1234-5678")
++        codes("OTP this is an unrelated order reference 123456")
++        codes("123456 是账单金额，而不是您的验证码")
++    }
++
++    @Test fun exactInputLimitAndOverLimitNeverMakePartialCodes() {
++        val valid = " ".repeat(ClipboardTextExtractor.MAX_INPUT_LENGTH - 10) + "OTP 739126"
++        codes(valid, "739126")
++        codes(valid + "7")
++        codes("OTP 739126 " + "x".repeat(ClipboardTextExtractor.MAX_INPUT_LENGTH))
++        codes(" ".repeat(ClipboardTextExtractor.MAX_INPUT_LENGTH - 8) + "12345678", "12345678")
++    }
++
++    @Test fun codesResultLimitCountsUniqueResultsInSourceOrder() {
++        val values = (0..24).map { (730000 + it).toString() }
++        val text = values.joinToString("。") { "OTP $it。OTP $it" }
++        assertEquals(values.take(20), ClipboardTextExtractor.verificationCodes(text))
++    }
++
++    @Test(timeout = 5000) fun boundedAdversarialRepeatedPrefixesAndKeywords() {
++        val text = ("http:// OTP www. 验证码 " .repeat(4000)).take(ClipboardTextExtractor.MAX_INPUT_LENGTH)
++        links(text); codes(text)
++        val digits = "9".repeat(ClipboardTextExtractor.MAX_INPUT_LENGTH)
++        links(digits); codes(digits)
++    }
++
++    @Test fun resultMutationCannotPolluteLaterCalls() {
++        val first = ClipboardTextExtractor.links("https://a.test https://b.test")
++        (first as? MutableList<String>)?.clear()
++        links("https://a.test https://b.test", "https://a.test", "https://b.test")
++        codes("OTP 739126", "739126")
 +    }
 +}
