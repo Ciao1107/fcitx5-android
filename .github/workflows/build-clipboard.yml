@@ -1,4 +1,4 @@
-name: Build Clipboard APK
+name: Build Clipboard Extraction APK
 
 "on":
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Apply clipboard multiselect patch
+      - name: Apply cumulative clipboard patch
         working-directory: source
         run: |
           test -f "$GITHUB_WORKSPACE/patch-input/clipboard-multiselect.patch"
@@ -75,11 +75,11 @@ jobs:
         with:
           cache-disabled: true
 
-      - name: Test selection state
+      - name: Test selection state and text extraction
         working-directory: source
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest --tests 'org.fcitx.fcitx5.android.input.clipboard.ClipboardSelectionTest' -PbuildABI="$BUILD_ABI" --stacktrace --console=plain
+          ./gradlew :app:testDebugUnitTest --tests 'org.fcitx.fcitx5.android.input.clipboard.ClipboardSelectionTest' --tests 'org.fcitx.fcitx5.android.input.clipboard.ClipboardTextExtractorTest' -PbuildABI="$BUILD_ABI" --stacktrace --console=plain
 
       - name: Build installable debug APKs
         working-directory: source
@@ -89,7 +89,7 @@ jobs:
       - name: Upload app and RIME plugin APKs
         uses: actions/upload-artifact@v7
         with:
-          name: fcitx5-clipboard-rime-${{ inputs.abi }}-debug
+          name: fcitx5-clipboard-extraction-rime-${{ inputs.abi }}-debug
           path: |
             source/app/build/outputs/apk/debug/**/*.apk
             source/plugin/rime/build/outputs/apk/debug/**/*.apk
